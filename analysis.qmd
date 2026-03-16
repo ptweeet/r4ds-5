@@ -1,0 +1,275 @@
+---
+title: "Earthquakes and Movies"
+author: "Alec Rogers"
+format: html
+execute:
+    echo: false
+---
+
+
+```{r}
+#| message: false
+
+library(tidyverse)
+library(leaflet)
+library(rvest)        
+library(httr2)
+library(ggrepel)
+library(htmltools)     
+```
+
+# Earthquakes
+```{r}
+convert_earthquake_time <- function(ms) {
+  as.POSIXct(ms / 1000, origin = "1970-01-01", tz = "UTC")
+}
+
+categorize_magnitude <- function(mag) {
+  case_when(
+    mag < 3.0 ~ "Minor",
+    mag >= 3.0 & mag < 4.0 ~ "Light",
+    mag >= 4.0 & mag < 5.0 ~ "Moderate",
+    mag >= 5.0 & mag < 6.0 ~ "Strong",
+    mag >= 6.0 & mag < 7.0 ~ "Major",
+    mag >= 7.0 ~ "Great",
+    TRUE ~ NA_character_
+  )
+}
+```
+
+```{r}
+#| cache: true
+
+earthquake_df <- jsonlite::read_json("data/earthquakes.geojson") |>
+  pluck("features") |> 
+  tibble(data = _) |> 
+  unnest_wider(data) |> 
+  unnest_wider(properties, names_sep = "_") |> 
+  hoist(geometry, coordinates = "coordinates") |> 
+  unnest_wider(coordinates, names_sep = "_") |> 
+  rename(
+    longitude = coordinates_1,
+    latitude  = coordinates_2,
+    depth     = coordinates_3
+  )|>
+    mutate(across(where(is.character), ~ifelse(.x == "null", NA, .x))) |>
+    filter(!if_any(c(properties_mag, longitude, latitude), is.na))|>
+        mutate(
+            datetime = convert_earthquake_time(as.numeric(properties_time)),
+            mag_category = categorize_magnitude(as.numeric(properties_mag))
+        )|>
+mutate(across(c(properties_mag, depth), as.numeric)) |>
+  filter(datetime >= Sys.Date() - 365) |>
+filter(longitude >= -125, longitude <= -66, latitude >= 20, latitude <= 50) |>
+mutate(
+  hour = hour(datetime),
+  day_of_week = wday(datetime, label = TRUE),
+  depth_category = case_when(
+    depth < 70 ~ "Shallow",
+    depth < 300 ~ "Intermediate",
+    depth < 600 ~ "Deep"
+  )
+) |>
+    select(longitude, latitude, properties_mag, properties_place, datetime, depth, mag_category, depth_category) |>
+    mutate(
+        tooltip_text = paste0(
+        "Magnitude: ", properties_mag, " (", mag_category, ")<br>",
+        "Location: ", properties_place, "<br>",
+        "Time: ", format(datetime, "%Y-%m-%d %H:%M"), "<br>",
+        "Depth: ", round(depth, 1), " km (", depth_category, ")"
+    )
+    )|>
+    filter(
+        longitude >= -180, longitude <= 180,
+        latitude >= -90, latitude <= 90,
+        properties_mag >= 0, properties_mag <= 10
+    ) |>
+mutate(
+  color = case_when(
+    properties_mag >= 6 ~ "red",
+    properties_mag >= 5 ~ "orange",
+    properties_mag >= 4 ~ "yellow",
+    properties_mag >= 3 ~ "green",
+    TRUE ~ "blue"
+  )
+) |>
+arrange(desc(properties_mag))
+```
+
+```{r}
+
+leaflet(earthquake_df) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addCircleMarkers(
+    lng = ~longitude,
+    lat = ~latitude,
+    radius = ~scales::rescale(properties_mag, to = c(4, 14)),
+    color = ~color,
+    stroke = TRUE,
+    weight = 1,
+    fillOpacity = 0.65,
+    popup = ~HTML(tooltip_text),
+    label = ~properties_place
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("green", "yellow", "orange", "red"),
+    labels = c("Minor (<3)", "Light (3–3.9)", "Moderate (4–4.9)", "Strong+ (5+)"),
+    title = "Magnitude",
+    opacity = 0.8
+  )
+```
+
+# Movies
+
+my code block
+```{r}
+extract_rating_info <- function(url) {
+  read_html(url) |>
+    html_element("table") |>
+    html_table() |>
+    select(
+      rank_title_year = `Rank & Title`,
+      rating = `IMDb Rating`
+    ) |>
+    mutate(
+      rank_title_year = str_replace_all(rank_title_year, "\n +", " ")
+    ) |>
+    separate_wider_regex(
+      rank_title_year,
+      patterns = c(
+        rank = "\\d+", "\\. ",
+        title = ".+", " +\\(",
+        year = "\\d+", "\\)"
+      )
+    )
+}
+
+
+url <- "https://web.archive.org/web/20220201012049/https://www.imdb.com/chart/top/"
+
+read_html(url) |>
+  html_element("table") |>
+  html_table() |>
+  select(
+    rank_title_year = `Rank & Title`,
+    rating = `IMDb Rating`
+  ) |>
+  mutate(
+    rating_detail = read_html(url) |>
+      html_elements("td strong") |>
+      html_attr("title"),
+    rank_title_year = str_replace_all(rank_title_year, "\n +", " ")
+  ) |>
+  separate_wider_regex(
+    rank_title_year,
+    patterns = c(
+      rank = "\\d+", "\\. ",
+      title = ".+", " +\\(",
+      year = "\\d+", "\\)"
+    )
+  ) |>
+  separate_wider_regex(
+    rating_detail,
+    patterns = c(
+      "\\d+\\.\\d+", " based on ",
+      user_ratings = "[\\d,]+", " user ratings"
+    )
+  ) |>
+  mutate(
+    user_ratings = parse_number(user_ratings),
+    across(c(rank, year), as.numeric),
+    decade = (year %/% 10) * 10,
+    rating_category = case_when(
+        rating >= 9.0 ~ "Masterpiece",
+        rating >= 8.5 ~ "Excellent",
+        rating >= 8.0 ~ "Very Good",
+        TRUE ~ "Good"
+    ),
+    popularity_category = case_when(
+        user_ratings >= 2000000 ~ "Very Popular",
+        user_ratings >= 1000000 ~ "Popular",
+        user_ratings >= 500000 ~ "Moderate",
+        TRUE ~ "Niche"
+    )
+  )|>
+  select(rank, title, year, rating, user_ratings) |>
+  arrange(rank)
+```
+
+class code block
+
+```{r}
+#| cache: true
+
+top_movies <- request("https://web.archive.org/web/20220201012049/https://www.imdb.com/chart/top/") |> 
+  req_perform() |> 
+  resp_body_html() |> 
+  html_element("table") |>
+  html_table() |>
+  select(
+    rank_title_year = `Rank & Title`,
+    rating = `IMDb Rating`
+  ) |>
+  mutate(
+    rank_title_year = str_replace_all(rank_title_year, "\n +", " "),
+    rating_details = request("https://web.archive.org/web/20220201012049/https://www.imdb.com/chart/top/") |> 
+  req_perform() |> 
+  resp_body_html() |> 
+      html_elements("td strong") |>
+      html_attr("title")
+  ) |>
+  separate_wider_regex(
+    rank_title_year,
+    patterns = c(
+      rank = "\\d+", "\\. ",
+      title = ".+", " +\\(",
+      year = "\\d+", "\\)"
+    )
+  ) |>
+  separate_wider_regex(
+    rating_details,
+    patterns = c(
+      "[0-9.]+ based on ",
+      number = "[0-9,]+",
+      " user ratings"
+    )
+  ) |>
+  mutate(
+    number = parse_number(number),
+    across(c(rank, year), as.numeric),
+    decade = paste0(floor(year/10)*10, "s"),
+    rating_category = case_when(
+      rating >= 9.0 ~ "Masterpiece (9.0+)",
+      rating >= 8.5 ~ "Excellent (8.5-8.9)", 
+      rating >= 8.0 ~ "Great (8.0-8.4)",
+      TRUE ~ "Good (<8.0)"
+    ),
+    popularity = case_when(
+      number >= 2000000 ~ "Very Popular (2M+)",
+      number >= 1000000 ~ "Popular (1M-2M)",
+      number >= 500000 ~ "Moderate (500K-1M)",
+      TRUE ~ "Niche (<500K)"
+    )
+  ) |>
+  select(rank, title, year, rating, number) |>
+  arrange(rank)
+```
+
+
+```{r}
+top_movies |>
+  mutate(decade = (year %/% 10) * 10) |>
+  ggplot(aes(x = decade, y = rating)) +
+  geom_jitter(aes(size = number), alpha = 0.6, width = 1.5) +
+  geom_smooth(se = FALSE, linewidth = 1.2) +
+  scale_size_continuous(labels = scales::comma) +
+  labs(
+    title = "IMDb Top 250 Movies: Ratings Across Decades",
+    subtitle = "Most top movies are rated between 8.0 and 9.2",
+    x = "Movie Release Decade",
+    y = "IMDb Rating",
+    size = "Number of Ratings"
+  ) +
+  theme_minimal(base_size = 14)
+```
